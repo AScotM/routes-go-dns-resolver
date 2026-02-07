@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
@@ -19,7 +20,6 @@ import (
 	"unicode"
 )
 
-// DNS Record Types
 const (
 	TypeA      = 1
 	TypeNS     = 2
@@ -58,7 +58,6 @@ var typeNames = map[uint16]string{
 	TypeANY:    "ANY",
 }
 
-// DNS Record
 type DNSRecord struct {
 	Name       string      `json:"name"`
 	Type       uint16      `json:"type"`
@@ -75,8 +74,15 @@ func (r *DNSRecord) RemainingTTL() int {
 	if r.CacheTime == nil {
 		return int(r.TTL)
 	}
-	elapsed := time.Since(*r.CacheTime).Seconds()
-	remaining := int(r.TTL) - int(elapsed)
+
+	elapsed := time.Since(*r.CacheTime)
+	if elapsed.Seconds() > float64(math.MaxInt32) {
+		return 0
+	}
+
+	elapsedSeconds := int(elapsed.Seconds())
+	remaining := int(r.TTL) - elapsedSeconds
+
 	if remaining < 0 {
 		return 0
 	}
@@ -89,27 +95,45 @@ func (r *DNSRecord) String() string {
 
 	switch r.Type {
 	case TypeMX:
-		return fmt.Sprintf("%s\t%d\t%d\t%s", typeStr, ttl, *r.Preference, r.Data)
+		if r.Preference != nil && r.Data != nil {
+			return fmt.Sprintf("%s\t%d\t%d\t%v", typeStr, ttl, *r.Preference, r.Data)
+		}
 	case TypeSOA:
-		soa := r.Data.(map[string]interface{})
-		return fmt.Sprintf("%s\t%d\t%s %s (%v %v %v %v %v)",
-			typeStr, ttl,
-			soa["mname"], soa["rname"],
-			soa["serial"], soa["refresh"], soa["retry"],
-			soa["expire"], soa["minimum"])
+		if soa, ok := r.Data.(map[string]interface{}); ok {
+			mname, _ := soa["mname"].(string)
+			rname, _ := soa["rname"].(string)
+			serial, _ := soa["serial"].(uint32)
+			refresh, _ := soa["refresh"].(uint32)
+			retry, _ := soa["retry"].(uint32)
+			expire, _ := soa["expire"].(uint32)
+			minimum, _ := soa["minimum"].(uint32)
+
+			return fmt.Sprintf("%s\t%d\t%s %s (%v %v %v %v %v)",
+				typeStr, ttl,
+				mname, rname,
+				serial, refresh, retry,
+				expire, minimum)
+		}
 	case TypeTXT:
-		return fmt.Sprintf("%s\t%d\t\"%s\"", typeStr, ttl, r.Data)
+		return fmt.Sprintf("%s\t%d\t\"%v\"", typeStr, ttl, r.Data)
 	case TypeSRV:
-		srv := r.Data.(map[string]interface{})
-		return fmt.Sprintf("%s\t%d\t%v %v %v %s",
-			typeStr, ttl,
-			srv["priority"], srv["weight"], srv["port"], srv["target"])
+		if srv, ok := r.Data.(map[string]interface{}); ok {
+			priority, _ := srv["priority"].(uint16)
+			weight, _ := srv["weight"].(uint16)
+			port, _ := srv["port"].(uint16)
+			target, _ := srv["target"].(string)
+
+			return fmt.Sprintf("%s\t%d\t%v %v %v %s",
+				typeStr, ttl,
+				priority, weight, port, target)
+		}
 	default:
 		return fmt.Sprintf("%s\t%d\t%v", typeStr, ttl, r.Data)
 	}
+
+	return fmt.Sprintf("%s\t%d\tINVALID", typeStr, ttl)
 }
 
-// DNSCache
 type DNSCache struct {
 	maxSize int
 	cache   map[string]*cacheEntry
@@ -144,8 +168,8 @@ func (c *DNSCache) Get(key string) []DNSRecord {
 	validRecords := make([]DNSRecord, 0, len(entry.records))
 
 	for _, record := range entry.records {
-		elapsed := now.Sub(entry.timestamp).Seconds()
-		if int(record.TTL) > int(elapsed) {
+		elapsed := int(now.Sub(entry.timestamp).Seconds())
+		if record.TTL > 0 && int(record.TTL) > elapsed {
 			cachedRecord := DNSRecord{
 				Name:       record.Name,
 				Type:       record.Type,
@@ -236,7 +260,6 @@ func (c *DNSCache) Size() int {
 	return len(c.cache)
 }
 
-// DNS Resolver
 type DNSResolver struct {
 	DNSServers    []string
 	Timeout       time.Duration
@@ -250,6 +273,9 @@ type DNSResolver struct {
 	statsMu     sync.RWMutex
 	rateLimit   map[string]time.Time
 	rateLimitMu sync.Mutex
+	
+	shutdownChan chan struct{}
+	wg           sync.WaitGroup
 }
 
 func NewDNSResolver(servers []string, timeout time.Duration, retries int, useTCP, requestDNSSEC, enableCache bool, maxCacheSize int) *DNSResolver {
@@ -259,12 +285,10 @@ func NewDNSResolver(servers []string, timeout time.Duration, retries int, useTCP
 			"1.1.1.1:53",
 			"9.9.9.9:53",
 			"208.67.222.222:53",
-			"[2001:4860:4860::8888]:53",
-			"[2606:4700:4700::1111]:53",
 		}
 	}
 
-	return &DNSResolver{
+	resolver := &DNSResolver{
 		DNSServers:    servers,
 		Timeout:       timeout,
 		Retries:       retries,
@@ -274,6 +298,45 @@ func NewDNSResolver(servers []string, timeout time.Duration, retries int, useTCP
 		Cache:         NewDNSCache(maxCacheSize),
 		queryStats:    make(map[string]int),
 		rateLimit:     make(map[string]time.Time),
+		shutdownChan:  make(chan struct{}),
+	}
+
+	resolver.wg.Add(1)
+	go resolver.periodicCleanup()
+
+	return resolver
+}
+
+func (r *DNSResolver) Shutdown() {
+	close(r.shutdownChan)
+	r.wg.Wait()
+}
+
+func (r *DNSResolver) periodicCleanup() {
+	defer r.wg.Done()
+	
+	ticker := time.NewTicker(10 * time.Minute)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			r.cleanupRateLimit()
+		case <-r.shutdownChan:
+			return
+		}
+	}
+}
+
+func (r *DNSResolver) cleanupRateLimit() {
+	r.rateLimitMu.Lock()
+	defer r.rateLimitMu.Unlock()
+
+	cutoff := time.Now().Add(-5 * time.Minute)
+	for key, lastTime := range r.rateLimit {
+		if lastTime.Before(cutoff) {
+			delete(r.rateLimit, key)
+		}
 	}
 }
 
@@ -288,25 +351,43 @@ func (r *DNSResolver) isValidDomain(domain string) bool {
 		return false
 	}
 
+	if strings.Contains(domain, "..") {
+		return false
+	}
+
+	if strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") {
+		return false
+	}
+
 	labels := strings.Split(domain, ".")
 	if len(labels) < 1 {
 		return false
 	}
 
 	for _, label := range labels {
-		// Check label length
 		if len(label) < 1 || len(label) > 63 {
 			return false
 		}
-		
-		// Check first character
+
 		if label[0] == '-' || label[len(label)-1] == '-' {
 			return false
 		}
-		
-		// Check all characters are valid
+
+		for i, ch := range label {
+			if !unicode.IsLetter(ch) && !unicode.IsDigit(ch) && ch != '-' {
+				if i == 0 && ch == '_' {
+					continue
+				}
+				return false
+			}
+		}
+
+		if strings.HasPrefix(label, "xn--") {
+			continue
+		}
+
 		for _, ch := range label {
-			if !unicode.IsLetter(ch) && !unicode.IsDigit(ch) && ch != '-' && ch != '_' {
+			if ch < 32 || ch > 126 {
 				return false
 			}
 		}
@@ -321,19 +402,22 @@ func (r *DNSResolver) buildQuery(domain string, queryType uint16) ([]byte, uint1
 	}
 
 	tid := make([]byte, 2)
-	rand.Read(tid)
+	if _, err := rand.Read(tid); err != nil {
+		return nil, 0, 0, fmt.Errorf("failed to generate transaction ID: %w", err)
+	}
 	transactionID := binary.BigEndian.Uint16(tid)
 
 	flags := uint16(0x0100)
-	sourcePort := 1024 + int(binary.BigEndian.Uint16(tid))%64512
+	maxPort := 65535 - 1024
+	sourcePort := 1024 + int(binary.BigEndian.Uint16(tid))%(maxPort+1)
 
 	header := make([]byte, 12)
 	binary.BigEndian.PutUint16(header[0:2], transactionID)
 	binary.BigEndian.PutUint16(header[2:4], flags)
-	binary.BigEndian.PutUint16(header[4:6], 1) // QDCOUNT
-	binary.BigEndian.PutUint16(header[6:8], 0) // ANCOUNT
-	binary.BigEndian.PutUint16(header[8:10], 0) // NSCOUNT
-	binary.BigEndian.PutUint16(header[10:12], 1) // ARCOUNT (for EDNS)
+	binary.BigEndian.PutUint16(header[4:6], 1)
+	binary.BigEndian.PutUint16(header[6:8], 0)
+	binary.BigEndian.PutUint16(header[8:10], 0)
+	binary.BigEndian.PutUint16(header[10:12], 1)
 
 	var qname []byte
 	if domain == "." {
@@ -349,20 +433,20 @@ func (r *DNSResolver) buildQuery(domain string, queryType uint16) ([]byte, uint1
 
 	question := make([]byte, 4)
 	binary.BigEndian.PutUint16(question[0:2], queryType)
-	binary.BigEndian.PutUint16(question[2:4], 1) // CLASS IN
+	binary.BigEndian.PutUint16(question[2:4], 1)
 
 	edns := make([]byte, 11)
-	edns[0] = 0 // root label
-	binary.BigEndian.PutUint16(edns[1:3], 41) // TYPE OPT
-	binary.BigEndian.PutUint16(edns[3:5], 4096) // UDP payload size
+	edns[0] = 0
+	binary.BigEndian.PutUint16(edns[1:3], 41)
+	binary.BigEndian.PutUint16(edns[3:5], 4096)
 
 	ednsFlags := uint32(0)
 	if r.RequestDNSSEC {
 		ednsFlags |= 0x80000000
 	}
 	binary.BigEndian.PutUint32(edns[5:9], ednsFlags)
-	edns[9] = 0 // RDLENGTH high byte
-	edns[10] = 0 // RDLENGTH low byte
+	edns[9] = 0
+	edns[10] = 0
 
 	query := append(header, qname...)
 	query = append(query, question...)
@@ -374,37 +458,43 @@ func (r *DNSResolver) buildQuery(domain string, queryType uint16) ([]byte, uint1
 func parseName(data []byte, offset int) (string, int, error) {
 	var labels []string
 	seenPointers := make(map[int]bool)
-	maxJumps := 20
+	const maxJumps = 50
 	jumpCount := 0
+	originalOffset := offset
 
 	for {
 		if offset >= len(data) {
-			return "", offset, errors.New("offset beyond packet length")
+			return "", originalOffset, errors.New("offset beyond packet length")
 		}
 
 		if seenPointers[offset] {
-			return "", offset, errors.New("DNS compression loop detected")
+			return "", originalOffset, errors.New("DNS compression loop detected")
 		}
 		seenPointers[offset] = true
 
 		length := int(data[offset])
+
 		if length == 0 {
-			return strings.Join(labels, "."), offset + 1, nil
+			name := strings.Join(labels, ".")
+			if name == "" {
+				name = "."
+			}
+			return name, offset + 1, nil
 		}
 
 		if (length & 0xC0) == 0xC0 {
 			if offset+1 >= len(data) {
-				return "", offset, errors.New("invalid DNS pointer offset")
+				return "", originalOffset, errors.New("invalid DNS pointer offset")
 			}
 
 			pointer := int(binary.BigEndian.Uint16(data[offset:offset+2])) & 0x3FFF
 			if pointer >= len(data) {
-				return "", offset, errors.New("DNS pointer out of bounds")
+				return "", originalOffset, errors.New("DNS pointer out of bounds")
 			}
 
 			jumpCount++
 			if jumpCount > maxJumps {
-				return "", offset, errors.New("too many DNS pointer jumps")
+				return "", originalOffset, errors.New("too many DNS pointer jumps")
 			}
 
 			offset = pointer
@@ -412,12 +502,22 @@ func parseName(data []byte, offset int) (string, int, error) {
 		}
 
 		offset++
-		if offset+length > len(data) {
-			return "", offset, errors.New("DNS label length exceeds packet size")
+		if length > 63 {
+			return "", originalOffset, fmt.Errorf("invalid label length: %d", length)
 		}
 
-		label := data[offset : offset+length]
-		labels = append(labels, string(label))
+		if offset+length > len(data) {
+			return "", originalOffset, errors.New("DNS label length exceeds packet size")
+		}
+
+		labelBytes := data[offset : offset+length]
+		for _, b := range labelBytes {
+			if b < 32 || b > 126 {
+				return "", originalOffset, fmt.Errorf("invalid character in label at offset %d", offset)
+			}
+		}
+
+		labels = append(labels, string(labelBytes))
 		offset += length
 	}
 }
@@ -484,6 +584,9 @@ func parseRecordData(rtype uint16, rdata []byte, packet []byte, rdataStart int) 
 			}
 			txtLen := int(rdata[pos])
 			pos++
+			if txtLen < 0 {
+				return nil, errors.New("invalid TXT length")
+			}
 			if pos+txtLen > len(rdata) {
 				break
 			}
@@ -526,7 +629,7 @@ func parseRecordData(rtype uint16, rdata []byte, packet []byte, rdataStart int) 
 	}
 }
 
-func (r *DNSResolver) parseResponse(data []byte, tid uint16) ([]DNSRecord, error) {
+func (r *DNSResolver) parseResponse(data []byte, tid uint16, queryType uint16) ([]DNSRecord, error) {
 	if len(data) < 12 {
 		return nil, errors.New("DNS response too short")
 	}
@@ -546,11 +649,6 @@ func (r *DNSResolver) parseResponse(data []byte, tid uint16) ([]DNSRecord, error
 		return nil, errors.New("not a DNS response")
 	}
 
-	totalRRs := int(qdcount) + int(ancount) + int(nscount) + int(arcount)
-	if totalRRs > 1000 {
-		return nil, fmt.Errorf("excessive RR count: %d", totalRRs)
-	}
-
 	rcode := flags & 0xF
 	if rcode != 0 {
 		errorCodes := map[uint16]string{
@@ -564,9 +662,19 @@ func (r *DNSResolver) parseResponse(data []byte, tid uint16) ([]DNSRecord, error
 		return nil, fmt.Errorf("DNS error: RCODE_%d", rcode)
 	}
 
+	authoritative := (flags>>10)&1 == 1
+	if authoritative {
+		fmt.Fprintf(os.Stderr, "Response is authoritative\n")
+	}
+
 	truncated := (flags>>9)&1 == 1
 	if truncated && !r.UseTCP {
-		fmt.Fprintf(os.Stderr, "Warning: Response truncated (TC=1), consider using TCP\n")
+		fmt.Fprintf(os.Stderr, "Warning: Response truncated (TC=1)\n")
+	}
+
+	totalRRs := int(qdcount) + int(ancount) + int(nscount) + int(arcount)
+	if totalRRs > 1000 {
+		return nil, fmt.Errorf("excessive RR count: %d", totalRRs)
 	}
 
 	offset := 12
@@ -578,6 +686,10 @@ func (r *DNSResolver) parseResponse(data []byte, tid uint16) ([]DNSRecord, error
 		}
 		if offset+4 > len(data) {
 			return nil, errors.New("question section truncated")
+		}
+		respType := binary.BigEndian.Uint16(data[offset : offset+2])
+		if queryType != TypeANY && respType != queryType {
+			return nil, fmt.Errorf("response type mismatch: expected %d, got %d", queryType, respType)
 		}
 		offset += 4
 	}
@@ -659,11 +771,101 @@ func (r *DNSResolver) parseResponse(data []byte, tid uint16) ([]DNSRecord, error
 	return records, nil
 }
 
-func (r *DNSResolver) sendQuery(query []byte, server string, sourcePort int) ([]byte, error) {
+func (r *DNSResolver) sendTCPQuery(ctx context.Context, query []byte, server string) ([]byte, error) {
+	dialer := &net.Dialer{
+		Timeout:   r.Timeout,
+		KeepAlive: 30 * time.Second,
+	}
+	
+	conn, err := dialer.DialContext(ctx, "tcp", server)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(r.Timeout)
+	}
+	conn.SetDeadline(deadline)
+
+	length := make([]byte, 2)
+	binary.BigEndian.PutUint16(length, uint16(len(query)))
+
+	if _, err := conn.Write(length); err != nil {
+		return nil, err
+	}
+	if _, err := conn.Write(query); err != nil {
+		return nil, err
+	}
+
+	if _, err := io.ReadFull(conn, length); err != nil {
+		return nil, err
+	}
+
+	responseLength := binary.BigEndian.Uint16(length)
+	if responseLength > 65535 {
+		return nil, errors.New("invalid response length")
+	}
+	
+	response := make([]byte, responseLength)
+
+	if _, err := io.ReadFull(conn, response); err != nil {
+		return nil, err
+	}
+
+	return response, nil
+}
+
+func (r *DNSResolver) sendUDPQuery(ctx context.Context, query []byte, server string, sourcePort int) ([]byte, error) {
+	dialer := &net.Dialer{
+		Timeout: r.Timeout,
+	}
+	
+	if sourcePort > 0 {
+		localAddr := &net.UDPAddr{
+			IP:   net.IPv4zero,
+			Port: sourcePort,
+		}
+		dialer.LocalAddr = localAddr
+	}
+	
+	conn, err := dialer.DialContext(ctx, "udp", server)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(r.Timeout)
+	}
+	conn.SetDeadline(deadline)
+
+	if _, err := conn.Write(query); err != nil {
+		return nil, err
+	}
+
+	response := make([]byte, 65535)
+	n, err := conn.Read(response)
+	if err != nil {
+		return nil, err
+	}
+
+	return response[:n], nil
+}
+
+func (r *DNSResolver) sendQuery(ctx context.Context, query []byte, server string, sourcePort int) ([]byte, error) {
 	r.rateLimitMu.Lock()
 	lastTime, exists := r.rateLimit[server]
 	if exists && time.Since(lastTime) < 100*time.Millisecond {
-		time.Sleep(100*time.Millisecond - time.Since(lastTime))
+		sleepTime := 100*time.Millisecond - time.Since(lastTime)
+		select {
+		case <-time.After(sleepTime):
+		case <-ctx.Done():
+			r.rateLimitMu.Unlock()
+			return nil, ctx.Err()
+		}
 	}
 	r.rateLimit[server] = time.Now()
 	r.rateLimitMu.Unlock()
@@ -673,72 +875,40 @@ func (r *DNSResolver) sendQuery(query []byte, server string, sourcePort int) ([]
 	r.statsMu.Unlock()
 
 	if r.UseTCP {
-		conn, err := net.DialTimeout("tcp", server, r.Timeout)
+		return r.sendTCPQuery(ctx, query, server)
+	} else {
+		response, err := r.sendUDPQuery(ctx, query, server, sourcePort)
 		if err != nil {
 			return nil, err
 		}
-		defer conn.Close()
-		conn.SetDeadline(time.Now().Add(r.Timeout))
 
-		length := make([]byte, 2)
-		binary.BigEndian.PutUint16(length, uint16(len(query)))
+		if len(response) >= 12 {
+			flags := binary.BigEndian.Uint16(response[2:4])
+			truncated := (flags>>9)&1 == 1
 
-		if _, err := conn.Write(length); err != nil {
-			return nil, err
-		}
-		if _, err := conn.Write(query); err != nil {
-			return nil, err
-		}
-
-		if _, err := io.ReadFull(conn, length); err != nil {
-			return nil, err
-		}
-
-		responseLength := binary.BigEndian.Uint16(length)
-		response := make([]byte, responseLength)
-
-		if _, err := io.ReadFull(conn, response); err != nil {
-			return nil, err
+			if truncated {
+				fmt.Fprintf(os.Stderr, "Response truncated, retrying with TCP\n")
+				tcpResponse, tcpErr := r.sendTCPQuery(ctx, query, server)
+				return tcpResponse, tcpErr
+			}
 		}
 
 		return response, nil
-	} else {
-		raddr, err := net.ResolveUDPAddr("udp", server)
-		if err != nil {
-			return nil, err
-		}
-
-		var laddr *net.UDPAddr
-		if sourcePort > 0 {
-			laddr = &net.UDPAddr{IP: net.IPv4zero, Port: sourcePort}
-		}
-
-		conn, err := net.DialUDP("udp", laddr, raddr)
-		if err != nil {
-			return nil, err
-		}
-		defer conn.Close()
-		conn.SetDeadline(time.Now().Add(r.Timeout))
-
-		if _, err := conn.Write(query); err != nil {
-			return nil, err
-		}
-
-		response := make([]byte, 4096)
-		n, _, err := conn.ReadFromUDP(response)
-		if err != nil {
-			return nil, err
-		}
-
-		return response[:n], nil
 	}
 }
 
 func (r *DNSResolver) getCacheKey(domain string, queryType uint16, server string) string {
-	return fmt.Sprintf("%s:%d:%s", domain, queryType, server)
+	keyParts := []string{
+		domain,
+		fmt.Sprintf("%d", queryType),
+		server,
+		fmt.Sprintf("%v", r.UseTCP),
+		fmt.Sprintf("%v", r.RequestDNSSEC),
+	}
+	return strings.Join(keyParts, ":")
 }
 
-func (r *DNSResolver) Resolve(domain string, queryTypes interface{}, server string, followCnames bool, cnameDepth int) ([]DNSRecord, error) {
+func (r *DNSResolver) ResolveWithContext(ctx context.Context, domain string, queryTypes interface{}, server string, followCnames bool, cnameDepth int) ([]DNSRecord, error) {
 	if cnameDepth > 15 {
 		return nil, errors.New("too many CNAME redirects (max 15)")
 	}
@@ -754,6 +924,12 @@ func (r *DNSResolver) Resolve(domain string, queryTypes interface{}, server stri
 		if strings.Contains(v, ",") {
 			typeStrs := strings.Split(v, ",")
 			for _, typeStr := range typeStrs {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				default:
+				}
+
 				qt, err := r.parseQueryType(strings.TrimSpace(typeStr))
 				if err != nil {
 					return nil, err
@@ -777,16 +953,45 @@ func (r *DNSResolver) Resolve(domain string, queryTypes interface{}, server stri
 
 	if len(types) > 1 {
 		var allRecords []DNSRecord
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		errCh := make(chan error, len(types))
+
 		for _, qt := range types {
-			records, err := r.Resolve(domain, qt, server, followCnames, cnameDepth)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: Failed to resolve %s for %s: %v\n",
-					typeNames[qt], domain, err)
-				continue
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			default:
 			}
-			allRecords = append(allRecords, records...)
+
+			wg.Add(1)
+			go func(qt uint16) {
+				defer wg.Done()
+
+				records, err := r.ResolveWithContext(ctx, domain, qt, server, followCnames, cnameDepth)
+				if err != nil {
+					errCh <- err
+					return
+				}
+
+				mu.Lock()
+				allRecords = append(allRecords, records...)
+				mu.Unlock()
+			}(qt)
 		}
-		return allRecords, nil
+
+		wg.Wait()
+		close(errCh)
+
+		if len(allRecords) > 0 {
+			return allRecords, nil
+		}
+
+		var errs []string
+		for err := range errCh {
+			errs = append(errs, err.Error())
+		}
+		return nil, fmt.Errorf("all queries failed: %s", strings.Join(errs, "; "))
 	}
 
 	queryType := types[0]
@@ -807,7 +1012,19 @@ func (r *DNSResolver) Resolve(domain string, queryTypes interface{}, server stri
 	var lastErrors []string
 
 	for attempt := 0; attempt < r.Retries; attempt++ {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		default:
+		}
+
 		for _, currentServer := range servers {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			default:
+			}
+
 			if currentServer == "" {
 				continue
 			}
@@ -820,20 +1037,28 @@ func (r *DNSResolver) Resolve(domain string, queryTypes interface{}, server stri
 				continue
 			}
 
-			response, err := r.sendQuery(query, currentServer, sourcePort)
+			response, err := r.sendQuery(ctx, query, currentServer, sourcePort)
 			if err != nil {
 				lastErrors = append(lastErrors, fmt.Sprintf("%s: %v", currentServer, err))
 				if attempt < r.Retries-1 {
-					time.Sleep(time.Duration(math.Pow(2, float64(attempt))) * time.Second)
+					select {
+					case <-time.After(time.Duration(math.Pow(2, float64(attempt))) * time.Second):
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
 				}
 				continue
 			}
 
-			records, err := r.parseResponse(response, tid)
+			records, err := r.parseResponse(response, tid, queryType)
 			if err != nil {
 				lastErrors = append(lastErrors, fmt.Sprintf("%s: %v", currentServer, err))
 				if attempt < r.Retries-1 {
-					time.Sleep(time.Duration(math.Pow(2, float64(attempt))) * time.Second)
+					select {
+					case <-time.After(time.Duration(math.Pow(2, float64(attempt))) * time.Second):
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
 				}
 				continue
 			}
@@ -847,7 +1072,8 @@ func (r *DNSResolver) Resolve(domain string, queryTypes interface{}, server stri
 			if queryType == TypeANY {
 				finalRecords = records
 			} else {
-				var targetRecords, cnameRecords []DNSRecord
+				var targetRecords []DNSRecord
+				var cnameRecords []DNSRecord
 				for _, rec := range records {
 					if rec.Type == queryType && rec.Section == "answer" {
 						targetRecords = append(targetRecords, rec)
@@ -860,18 +1086,27 @@ func (r *DNSResolver) Resolve(domain string, queryTypes interface{}, server stri
 				if len(targetRecords) > 0 {
 					finalRecords = targetRecords
 				} else if followCnames && len(cnameRecords) > 0 {
-					cnameTarget := cnameRecords[0].Data.(string)
-					fmt.Fprintf(os.Stderr, "Following CNAME %s -> %s\n", domain, cnameTarget)
+					for _, cnameRec := range cnameRecords {
+						var cnameTarget string
+						if target, ok := cnameRec.Data.(string); ok {
+							cnameTarget = target
+						} else {
+							lastErrors = append(lastErrors, fmt.Sprintf("%s: invalid CNAME target type", currentServer))
+							continue
+						}
+						fmt.Fprintf(os.Stderr, "Following CNAME %s -> %s\n", domain, cnameTarget)
 
-					nextServer := server
-					if nextServer == "" {
-						nextServer = currentServer
-					}
+						nextServer := server
+						if nextServer == "" {
+							nextServer = currentServer
+						}
 
-					finalRecords, err = r.Resolve(cnameTarget, queryType, nextServer, true, cnameDepth+1)
-					if err != nil {
-						lastErrors = append(lastErrors, fmt.Sprintf("%s: CNAME follow failed: %v", currentServer, err))
-						continue
+						cnameRecords, err := r.ResolveWithContext(ctx, cnameTarget, queryType, nextServer, true, cnameDepth+1)
+						if err != nil {
+							lastErrors = append(lastErrors, fmt.Sprintf("%s: CNAME follow failed: %v", currentServer, err))
+							continue
+						}
+						finalRecords = append(finalRecords, cnameRecords...)
 					}
 				}
 			}
@@ -891,6 +1126,11 @@ func (r *DNSResolver) Resolve(domain string, queryTypes interface{}, server stri
 	}
 
 	return nil, fmt.Errorf("all %d attempts failed. Errors: %s", r.Retries, strings.Join(lastErrors, "; "))
+}
+
+func (r *DNSResolver) Resolve(domain string, queryTypes interface{}, server string, followCnames bool, cnameDepth int) ([]DNSRecord, error) {
+	ctx := context.Background()
+	return r.ResolveWithContext(ctx, domain, queryTypes, server, followCnames, cnameDepth)
 }
 
 func (r *DNSResolver) parseQueryType(queryType string) (uint16, error) {
@@ -1005,7 +1245,8 @@ func (r *DNSResolver) Query(domain string, queryTypes interface{}, server string
 
 	for _, secName := range []string{"answer", "authority", "additional"} {
 		if len(sections[secName]) > 0 {
-			fmt.Printf("\n;; %s Section:\n", strings.Title(secName))
+			title := strings.ToUpper(secName[:1]) + secName[1:]
+			fmt.Printf("\n;; %s Section:\n", title)
 			for _, rec := range sections[secName] {
 				if verbose {
 					fmt.Printf("%s\t%s\n", rec.Name, rec.String())
@@ -1055,8 +1296,11 @@ func validateServerString(serverStr string) (string, error) {
 				return fmt.Sprintf("[%s]:53", ip), nil
 			}
 			port, err := strconv.Atoi(portStr)
-			if err != nil || port < 1 || port > 65535 {
+			if err != nil || port < 0 || port > 65535 {
 				return "", fmt.Errorf("invalid port number: %s", portStr)
+			}
+			if port == 0 {
+				port = 53
 			}
 			return fmt.Sprintf("[%s]:%d", ip, port), nil
 		} else {
@@ -1076,8 +1320,11 @@ func validateServerString(serverStr string) (string, error) {
 			}
 
 			port, err := strconv.Atoi(portStr)
-			if err != nil || port < 1 || port > 65535 {
+			if err != nil || port < 0 || port > 65535 {
 				return "", fmt.Errorf("invalid port number: %s", portStr)
+			}
+			if port == 0 {
+				port = 53
 			}
 			return fmt.Sprintf("%s:%d", ip, port), nil
 		} else if len(parts) == 1 {
@@ -1172,7 +1419,7 @@ func main() {
 	}
 
 	resolver := NewDNSResolver(
-		nil, // Use default servers
+		nil,
 		3*time.Second,
 		3,
 		useTCP,
@@ -1180,6 +1427,8 @@ func main() {
 		!noCache,
 		1024,
 	)
+
+	defer resolver.Shutdown()
 
 	if ipv6Only {
 		resolver.DNSServers = getIPv6Servers(resolver.DNSServers)
