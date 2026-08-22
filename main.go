@@ -717,10 +717,11 @@ func (r *DNSResolver) parseResponse(data []byte, tid uint16, queryType uint16) (
 	offset := 12
 
 	for i := 0; i < int(qdcount); i++ {
-		_, offset, err := parseName(data, offset)
+		_, nextOffset, err := parseName(data, offset)
 		if err != nil {
 			return nil, err
 		}
+		offset = nextOffset
 		if offset+4 > len(data) {
 			return nil, errors.New("question section truncated")
 		}
