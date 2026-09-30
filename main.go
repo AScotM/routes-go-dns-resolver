@@ -1,6 +1,7 @@
 package main
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -137,14 +138,14 @@ func (r *DNSRecord) String() string {
 type DNSCache struct {
 	maxSize int
 	cache   map[string]*cacheEntry
-	mu      sync.RWMutex
-	lru     []string
+	mu      sync.Mutex
+	lru     *list.List
 }
 
 type cacheEntry struct {
-	timestamp  time.Time
-	records    []DNSRecord
-	lastAccess time.Time
+	timestamp time.Time
+	records   []DNSRecord
+	element   *list.Element
 }
 
 func NewDNSCache(maxSize int) *DNSCache {
@@ -155,112 +156,107 @@ func NewDNSCache(maxSize int) *DNSCache {
 	return &DNSCache{
 		maxSize: maxSize,
 		cache:   make(map[string]*cacheEntry),
-		lru:     make([]string, 0, maxSize),
+		lru:     list.New(),
 	}
 }
 
-func (c *DNSCache) Get(key string) []DNSRecord {
-	c.mu.RLock()
-	entry, exists := c.cache[key]
-	c.mu.RUnlock()
+func cloneRecord(record DNSRecord, cacheTime *time.Time) DNSRecord {
+	cloned := record
+	cloned.CacheTime = cacheTime
+	if record.Rdata != nil {
+		cloned.Rdata = append([]byte(nil), record.Rdata...)
+	}
+	return cloned
+}
 
+func (c *DNSCache) Get(key string) []DNSRecord {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	entry, exists := c.cache[key]
 	if !exists {
 		return nil
 	}
 
 	now := time.Now()
 	validRecords := make([]DNSRecord, 0, len(entry.records))
-
 	for _, record := range entry.records {
-		elapsed := int(now.Sub(entry.timestamp).Seconds())
-		if record.TTL > 0 && int(record.TTL) > elapsed {
-			cachedRecord := DNSRecord{
-				Name:       record.Name,
-				Type:       record.Type,
-				TypeName:   record.TypeName,
-				TTL:        record.TTL,
-				Data:       record.Data,
-				Section:    record.Section,
-				Preference: record.Preference,
-				Rdata:      record.Rdata,
-				CacheTime:  &entry.timestamp,
-			}
-			validRecords = append(validRecords, cachedRecord)
+		elapsed := now.Sub(entry.timestamp)
+		if record.TTL == 0 || elapsed >= time.Duration(record.TTL)*time.Second {
+			continue
 		}
+		validRecords = append(validRecords, cloneRecord(record, &entry.timestamp))
 	}
 
-	if len(validRecords) > 0 {
-		c.mu.Lock()
-		entry.lastAccess = now
-		c.updateLRU(key)
-		c.mu.Unlock()
-		return validRecords
-	} else {
-		c.mu.Lock()
-		delete(c.cache, key)
-		c.removeFromLRU(key)
-		c.mu.Unlock()
+	if len(validRecords) == 0 {
+		c.removeEntry(entry)
 		return nil
 	}
+
+	c.lru.MoveToBack(entry.element)
+	return validRecords
 }
 
 func (c *DNSCache) Put(key string, records []DNSRecord) {
+	if len(records) == 0 {
+		return
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if _, exists := c.cache[key]; exists {
-		delete(c.cache, key)
-		c.removeFromLRU(key)
+	if existing, exists := c.cache[key]; exists {
+		c.removeEntry(existing)
 	}
 
 	now := time.Now()
-	c.cache[key] = &cacheEntry{
-		timestamp:  now,
-		records:    records,
-		lastAccess: now,
+	stored := make([]DNSRecord, 0, len(records))
+	for _, record := range records {
+		cloned := cloneRecord(record, nil)
+		stored = append(stored, cloned)
 	}
 
-	c.lru = append(c.lru, key)
+	element := c.lru.PushBack(key)
+	c.cache[key] = &cacheEntry{timestamp: now, records: stored, element: element}
 
-	if len(c.cache) > c.maxSize {
+	for len(c.cache) > c.maxSize {
 		c.evictOldest()
 	}
 }
 
-func (c *DNSCache) evictOldest() {
-	if len(c.lru) == 0 {
+func (c *DNSCache) removeEntry(entry *cacheEntry) {
+	if entry == nil || entry.element == nil {
 		return
 	}
-
-	oldestKey := c.lru[0]
-	delete(c.cache, oldestKey)
-	c.lru = c.lru[1:]
+	key, _ := entry.element.Value.(string)
+	delete(c.cache, key)
+	c.lru.Remove(entry.element)
+	entry.element = nil
 }
 
-func (c *DNSCache) updateLRU(key string) {
-	c.removeFromLRU(key)
-	c.lru = append(c.lru, key)
-}
-
-func (c *DNSCache) removeFromLRU(key string) {
-	for i, k := range c.lru {
-		if k == key {
-			c.lru = append(c.lru[:i], c.lru[i+1:]...)
-			break
-		}
+func (c *DNSCache) evictOldest() {
+	element := c.lru.Front()
+	if element == nil {
+		return
 	}
+	key, _ := element.Value.(string)
+	if entry, exists := c.cache[key]; exists {
+		c.removeEntry(entry)
+		return
+	}
+	c.lru.Remove(element)
 }
 
 func (c *DNSCache) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.cache = make(map[string]*cacheEntry)
-	c.lru = make([]string, 0, c.maxSize)
+	c.lru.Init()
 }
 
 func (c *DNSCache) Size() int {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return len(c.cache)
 }
 
@@ -279,6 +275,7 @@ type DNSResolver struct {
 	rateLimitMu sync.Mutex
 
 	shutdownChan chan struct{}
+	shutdownOnce sync.Once
 	wg           sync.WaitGroup
 }
 
@@ -315,7 +312,9 @@ func NewDNSResolver(servers []string, timeout time.Duration, retries int, useTCP
 }
 
 func (r *DNSResolver) Shutdown() {
-	close(r.shutdownChan)
+	r.shutdownOnce.Do(func() {
+		close(r.shutdownChan)
+	})
 	r.wg.Wait()
 }
 
@@ -642,8 +641,9 @@ func parseRecordData(rtype uint16, rdata []byte, packet []byte, rdataStart int) 
 		if err != nil {
 			return nil, err
 		}
-		if offset+20 > len(packet) {
-			return nil, errors.New("SOA numeric fields truncated")
+		rdataEnd := rdataStart + len(rdata)
+		if offset < rdataStart || offset+20 > rdataEnd || offset+20 > len(packet) {
+			return nil, errors.New("SOA numeric fields exceed RDATA boundary")
 		}
 		serial := binary.BigEndian.Uint32(packet[offset : offset+4])
 		refresh := binary.BigEndian.Uint32(packet[offset+4 : offset+8])
@@ -784,8 +784,6 @@ func (r *DNSResolver) parseResponse(data []byte, tid uint16, queryType uint16) (
 
 			parsedData, err := parseRecordData(rtype, rdata, data, rdataStart)
 			if err != nil {
-				record.Type = TypeANY
-				record.TypeName = "ANY"
 				record.Data = hex.EncodeToString(rdata)
 			} else {
 				switch rtype {
