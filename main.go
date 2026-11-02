@@ -441,7 +441,7 @@ func (r *DNSResolver) buildQuery(domain string, queryType uint16) ([]byte, uint1
 	edns := make([]byte, 11)
 	edns[0] = 0
 	binary.BigEndian.PutUint16(edns[1:3], 41)
-	binary.BigEndian.PutUint16(edns[3:5], 4096)
+	binary.BigEndian.PutUint16(edns[3:5], 1232)
 
 	ednsFlags := uint32(0)
 	if r.RequestDNSSEC {
@@ -705,8 +705,8 @@ func (r *DNSResolver) parseResponse(data []byte, tid uint16, queryType uint16) (
 	}
 
 	truncated := (flags>>9)&1 == 1
-	if truncated && !r.UseTCP {
-		fmt.Fprintf(os.Stderr, "Warning: Response truncated (TC=1)\n")
+	if truncated {
+		return nil, errors.New("truncated DNS response (TC=1)")
 	}
 
 	totalRRs := int(qdcount) + int(ancount) + int(nscount) + int(arcount)
@@ -762,7 +762,7 @@ func (r *DNSResolver) parseResponse(data []byte, tid uint16, queryType uint16) (
 			offset += 10
 
 			if offset+int(rdlength) > len(data) {
-				return nil, errors.New("RR data exceeds packet size")
+				return nil, fmt.Errorf("RR data exceeds packet size: section=%s index=%d name=%q type=%d class=%d ttl=%d rdlength=%d offset=%d packet=%d", section.name, i, name, rtype, rclass, ttl, rdlength, offset, len(data))
 			}
 
 			rdata := data[offset : offset+int(rdlength)]
@@ -771,6 +771,9 @@ func (r *DNSResolver) parseResponse(data []byte, tid uint16, queryType uint16) (
 
 			if rclass != 1 {
 				continue
+			}
+			if (rtype == TypeA && rdlength != 4) || (rtype == TypeAAAA && rdlength != 16) {
+				return nil, fmt.Errorf("invalid address RDATA length: section=%s name=%q type=%d length=%d", section.name, name, rtype, rdlength)
 			}
 
 			record := DNSRecord{
